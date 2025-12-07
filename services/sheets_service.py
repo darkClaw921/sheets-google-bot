@@ -36,7 +36,7 @@ class SheetsService:
             self.mcp_client = await get_mcp_client()
             
             # Создаем и инициализируем OpenAI сервис
-            self.openai_service = OpenAIService(self.mcp_client)
+            self.openai_service = OpenAIService(self.mcp_client, self.conversation_manager)
             await self.openai_service.initialize()
             
             self._initialized = True
@@ -46,13 +46,14 @@ class SheetsService:
             logger.error(f"Ошибка инициализации SheetsService: {e}")
             raise
     
-    async def process_user_request(self, user_id: int, user_message: str) -> str:
+    async def process_user_request(self, user_id: int, user_message: str, skip_user_message_save: bool = False) -> str:
         """
         Обработка запроса пользователя с учетом истории диалога
         
         Args:
             user_id: ID пользователя
             user_message: Текст запроса от пользователя
+            skip_user_message_save: Если True, не сохраняет сообщение пользователя (уже сохранено ранее)
             
         Returns:
             Ответ для пользователя
@@ -128,16 +129,17 @@ class SheetsService:
                 response_data = json.loads(response)
                 if isinstance(response_data, dict):
                     response_type = response_data.get("_type")
-                    if response_type in ["confirmation_required", "multiple_matches", "sheet_selection_required"]:
+                    if response_type in ["confirmation_required", "multiple_matches", "sheet_selection_required", "clarification_required"]:
                         # Для этих типов ответов не добавляем сообщения в историю сейчас
-                        # Добавим после подтверждения/выбора
+                        # Добавим после подтверждения/выбора/уточнения
                         return response
             except (json.JSONDecodeError, ValueError):
                 # Обычный текстовый ответ
                 pass
             
-            # Добавляем сообщение пользователя ВСЕГДА (если не специальный тип ответа)
-            self.conversation_manager.add_message(user_id, "user", user_message)
+            # Добавляем сообщение пользователя ВСЕГДА (если не специальный тип ответа и не пропущено сохранение)
+            if not skip_user_message_save:
+                self.conversation_manager.add_message(user_id, "user", user_message)
             
             # Добавляем ответ ассистента в историю
             self.conversation_manager.add_message(user_id, "assistant", response)
@@ -379,6 +381,184 @@ class SheetsService:
             
         except Exception as e:
             logger.error(f"Ошибка обновления структуры листа: {e}")
+    
+    async def get_template_sheets(self, user_id: int, spreadsheet_id: str, new_sheet_name: str) -> str:
+        """
+        Получить список листов-шаблонов в таблице (где в названии есть слово "шаблон")
+        
+        Args:
+            user_id: ID пользователя
+            spreadsheet_id: ID таблицы
+            new_sheet_name: Имя для нового листа
+            
+        Returns:
+            JSON строка с типом template_selection_required или сообщение об ошибке
+        """
+        try:
+            logger.info(f"Поиск шаблонов в таблице {spreadsheet_id} для пользователя {user_id}")
+            
+            # Получаем список всех листов
+            import json
+            list_result = await self.mcp_client.call_tool(
+                "list_sheets",
+                {"spreadsheet_id": spreadsheet_id}
+            )
+            
+            if isinstance(list_result, str):
+                try:
+                    list_result = json.loads(list_result)
+                except:
+                    list_result = {"error": list_result}
+            
+            if isinstance(list_result, dict) and "sheets" in list_result:
+                sheets = list_result.get("sheets", [])
+                spreadsheet_title = list_result.get("spreadsheet_title", "")
+                
+                # Фильтруем листы, где в названии есть слово "шаблон" (без учета регистра)
+                templates = []
+                for sheet in sheets:
+                    sheet_title = sheet.get("title", "")
+                    if "шаблон" in sheet_title.lower():
+                        templates.append(sheet)
+                
+                if not templates:
+                    return "❌ В таблице не найдено листов-шаблонов (листы с словом 'шаблон' в названии)."
+                
+                # Если только один шаблон, сразу копируем
+                if len(templates) == 1:
+                    template = templates[0]
+                    return await self.create_sheet_from_template(
+                        user_id=user_id,
+                        spreadsheet_id=spreadsheet_id,
+                        template_sheet_name=template.get("title", ""),
+                        new_sheet_name=new_sheet_name
+                    )
+                
+                # Если несколько шаблонов, возвращаем список для выбора
+                return json.dumps({
+                    "_type": "template_selection_required",
+                    "message": "Найдено несколько шаблонов",
+                    "spreadsheet_id": spreadsheet_id,
+                    "spreadsheet_title": spreadsheet_title,
+                    "templates": templates
+                }, ensure_ascii=False)
+            else:
+                logger.error(f"Не удалось получить список листов: {list_result}")
+                return "Ошибка при получении списка листов таблицы"
+                
+        except Exception as e:
+            logger.error(f"Ошибка при поиске шаблонов: {e}")
+            return f"Произошла ошибка: {str(e)}"
+    
+    async def create_sheet_from_template(
+        self,
+        user_id: int,
+        spreadsheet_id: str,
+        template_sheet_name: str,
+        new_sheet_name: str
+    ) -> str:
+        """
+        Создать новый лист из шаблона (копировать и переименовать)
+        
+        Args:
+            user_id: ID пользователя
+            spreadsheet_id: ID таблицы
+            template_sheet_name: Название листа-шаблона
+            new_sheet_name: Название для нового листа
+            
+        Returns:
+            Сообщение о результате операции
+        """
+        try:
+            logger.info(
+                f"Создание листа '{new_sheet_name}' из шаблона '{template_sheet_name}' "
+                f"в таблице {spreadsheet_id} для пользователя {user_id}"
+            )
+            
+            # Копируем лист в той же таблице
+            copy_result = await self.mcp_client.call_tool(
+                "copy_sheet",
+                {
+                    "source_spreadsheet_id": spreadsheet_id,
+                    "source_sheet_name": template_sheet_name,
+                    "dest_spreadsheet_id": spreadsheet_id
+                }
+            )
+            
+            import json
+            if isinstance(copy_result, str):
+                try:
+                    copy_result = json.loads(copy_result)
+                except:
+                    copy_result = {"error": copy_result}
+            
+            if isinstance(copy_result, dict) and copy_result.get("success"):
+                # Получаем ID скопированного листа
+                copied_sheet_id = copy_result.get("copied_sheet_id")
+                
+                # Получаем список листов чтобы найти имя скопированного листа
+                list_result = await self.mcp_client.call_tool(
+                    "list_sheets",
+                    {"spreadsheet_id": spreadsheet_id}
+                )
+                
+                if isinstance(list_result, str):
+                    try:
+                        list_result = json.loads(list_result)
+                    except:
+                        list_result = {}
+                
+                copied_sheet_name = None
+                if isinstance(list_result, dict) and "sheets" in list_result:
+                    sheets = list_result.get("sheets", [])
+                    for sheet in sheets:
+                        # Сравниваем ID листа (может быть строкой или числом)
+                        sheet_id = sheet.get("id")
+                        if str(sheet_id) == str(copied_sheet_id):
+                            copied_sheet_name = sheet.get("title", "")
+                            break
+                
+                if not copied_sheet_name:
+                    # Пробуем стандартное имя "Копия {template_sheet_name}"
+                    copied_sheet_name = f"Копия {template_sheet_name}"
+                
+                # Переименовываем скопированный лист
+                rename_result = await self.mcp_client.call_tool(
+                    "rename_sheet",
+                    {
+                        "spreadsheet_id": spreadsheet_id,
+                        "old_sheet_name": copied_sheet_name,
+                        "new_sheet_name": new_sheet_name
+                    }
+                )
+                
+                if isinstance(rename_result, str):
+                    try:
+                        rename_result = json.loads(rename_result)
+                    except:
+                        rename_result = {"error": rename_result}
+                
+                if isinstance(rename_result, dict) and rename_result.get("success"):
+                    logger.success(
+                        f"Лист '{new_sheet_name}' успешно создан из шаблона '{template_sheet_name}' "
+                        f"для пользователя {user_id}"
+                    )
+                    return (
+                        f"✅ Лист '{new_sheet_name}' успешно создан из шаблона '{template_sheet_name}'!\n\n"
+                        f"Таблица: {copy_result.get('dest_spreadsheet', '')}"
+                    )
+                else:
+                    error_msg = rename_result.get("error", "Неизвестная ошибка")
+                    logger.error(f"Ошибка переименования листа: {error_msg}")
+                    return f"❌ Лист скопирован, но не удалось переименовать: {error_msg}"
+            else:
+                error_msg = copy_result.get("error", "Неизвестная ошибка")
+                logger.error(f"Ошибка копирования листа: {error_msg}")
+                return f"❌ Ошибка при копировании шаблона: {error_msg}"
+                
+        except Exception as e:
+            logger.error(f"Ошибка при создании листа из шаблона: {e}")
+            return f"Произошла ошибка: {str(e)}"
     
     async def _get_sheet_description_from_llm(self, markdown_structure: str) -> Optional[str]:
         """

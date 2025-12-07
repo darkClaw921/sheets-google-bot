@@ -197,3 +197,48 @@ def get_sheets_list_keyboard(sheets: List[Dict[str, Any]], spreadsheet_id: str, 
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
     return keyboard
+
+
+def get_template_selection_keyboard(templates: List[Dict[str, Any]], user_id: int) -> InlineKeyboardMarkup:
+    """
+    Клавиатура со списком шаблонов для выбора
+    
+    Args:
+        templates: Список листов-шаблонов с полями 'title' и 'id'
+        user_id: ID пользователя (для формирования короткого callback_data)
+    
+    Returns:
+        Inline клавиатура с кнопками шаблонов
+    """
+    buttons = []
+    
+    # Создаем кнопки для каждого шаблона (максимум 20)
+    for idx, template in enumerate(templates[:20]):
+        template_name = template.get("title", "Без названия")
+        
+        # Ограничиваем длину названия для кнопки
+        if len(template_name) > 40:
+            template_name = template_name[:37] + '...'
+        
+        # Используем короткий callback_data: user_id:template_index
+        # Данные о шаблонах хранятся в ConversationManager
+        callback_data = f"select_template:{user_id}:{idx}"
+        
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"📋 {template_name}",
+                callback_data=callback_data
+            )
+        ])
+    
+    # Если шаблонов больше 20, добавляем информацию
+    if len(templates) > 20:
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"ℹ️ Показано {len(buttons)} из {len(templates)} шаблонов",
+                callback_data="info_more_templates"
+            )
+        ])
+    
+    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons)
+    return keyboard

@@ -412,12 +412,16 @@ async def select_sheet_list(callback: CallbackQuery):
                 # Есть исходный запрос пользователя - выполняем его с выбранным листом
                 logger.info(f"Выполняем исходный запрос пользователя {user_id} с выбранным листом '{sheet_name}'")
                 
+                # Сохраняем сообщение пользователя в историю ПЕРЕД обработкой
+                service.conversation_manager.add_message(user_id, "user", user_message)
+                
                 # Очищаем сохраненные данные перед выполнением запроса
                 service.conversation_manager.clear_pending_matches(user_id)
                 
                 # Выполняем исходный запрос пользователя (теперь с выбранным листом)
+                # Указываем skip_user_message_save=True, так как сообщение уже сохранено выше
                 try:
-                    result = await service.process_user_request(user_id, user_message)
+                    result = await service.process_user_request(user_id, user_message, skip_user_message_save=True)
                     
                     # Проверяем тип ответа и обрабатываем специальные форматы
                     try:
@@ -433,6 +437,8 @@ async def select_sheet_list(callback: CallbackQuery):
                             )
                             keyboard = get_confirmation_keyboard()
                             await callback.message.answer(message_text, reply_markup=keyboard)
+                            # Сохраняем ответ ассистента в историю
+                            service.conversation_manager.add_message(user_id, "assistant", message_text)
                             logger.info(f"Запрошено подтверждение операции для пользователя {user_id}")
                             return
                         
@@ -457,6 +463,8 @@ async def select_sheet_list(callback: CallbackQuery):
                             
                             keyboard = get_matches_keyboard(matches=matches, user_id=user_id)
                             await callback.message.answer(message_text, reply_markup=keyboard)
+                            # Сохраняем ответ ассистента в историю
+                            service.conversation_manager.add_message(user_id, "assistant", message_text)
                             logger.info(f"Показаны варианты выбора для пользователя {user_id}")
                             return
                         
@@ -480,6 +488,9 @@ async def select_sheet_list(callback: CallbackQuery):
                                     f"Обнаружен JSON с параметрами инструмента, автоматически вызываю инструмент: {result[:200]}... "
                                     f"Пользователь: {user_id}"
                                 )
+                                
+                                # Сохраняем ответ ассистента (JSON с параметрами) в историю перед автоматическим вызовом
+                                service.conversation_manager.add_message(user_id, "assistant", result)
                                 
                                 # Определяем инструмент по параметрам
                                 function_name = None
@@ -561,7 +572,9 @@ async def select_sheet_list(callback: CallbackQuery):
                                                 "Нет search_column при авто-вызове find_and_update_cell_by_search,"
                                                 " повтори вызов инструмента с явной search_column."
                                             )
-                                            retry_result = await service.process_user_request(user_id, retry_user_message)
+                                            # Сохраняем retry сообщение пользователя перед обработкой
+                                            service.conversation_manager.add_message(user_id, "user", retry_user_message)
+                                            retry_result = await service.process_user_request(user_id, retry_user_message, skip_user_message_save=True)
                                             try:
                                                 import json
                                                 retry_data = json.loads(retry_result)
@@ -574,6 +587,8 @@ async def select_sheet_list(callback: CallbackQuery):
                                                             f"{retry_data.get('description', 'Операция изменит данные в таблице')}"
                                                         )
                                                         await callback.message.answer(msg, reply_markup=get_confirmation_keyboard())
+                                                        # Сохраняем ответ ассистента в историю
+                                                        service.conversation_manager.add_message(user_id, "assistant", msg)
                                                         return
                                                     if rtype == "multiple_matches":
                                                         from bot.keyboards.inline import get_matches_keyboard
@@ -591,6 +606,8 @@ async def select_sheet_list(callback: CallbackQuery):
                                                             "new_value": retry_data.get("new_value")
                                                         })
                                                         await callback.message.answer(msg, reply_markup=get_matches_keyboard(matches=matches, user_id=user_id))
+                                                        # Сохраняем ответ ассистента в историю
+                                                        service.conversation_manager.add_message(user_id, "assistant", msg)
                                                         return
                                                     if rtype == "sheet_selection_required":
                                                         sheets = retry_data.get("sheets", [])
@@ -617,6 +634,8 @@ async def select_sheet_list(callback: CallbackQuery):
                                             except (json.JSONDecodeError, ValueError, TypeError):
                                                 pass
                                             await callback.message.answer(retry_result)
+                                            # Сохраняем ответ ассистента в историю
+                                            service.conversation_manager.add_message(user_id, "assistant", retry_result)
                                             return
                                     
                                     logger.info(f"Автоматически вызываю инструмент {function_name} с параметрами: {function_args}")
@@ -658,6 +677,8 @@ async def select_sheet_list(callback: CallbackQuery):
                                             )
                                             keyboard = get_matches_keyboard(matches=matches, user_id=user_id)
                                             await callback.message.answer(message_text, reply_markup=keyboard)
+                                            # Сохраняем ответ ассистента в историю
+                                            service.conversation_manager.add_message(user_id, "assistant", message_text)
                                             logger.info(f"Показаны варианты выбора для пользователя {user_id}")
                                             return
                                         
@@ -675,12 +696,16 @@ async def select_sheet_list(callback: CallbackQuery):
                                             await callback.message.answer(success_message)
                                             
                                             # Сохраняем результат в историю
+                                            # Сообщение пользователя уже сохранено выше перед вызовом process_user_request
                                             service.conversation_manager.add_message(user_id, "assistant", success_message)
                                             return
                                         else:
                                             # Ошибка выполнения
                                             error_msg = parsed_result.get("error", str(parsed_result)) if isinstance(parsed_result, dict) else str(parsed_result)
-                                            await callback.message.answer(f"❌ Ошибка выполнения операции: {error_msg}")
+                                            error_message = f"❌ Ошибка выполнения операции: {error_msg}"
+                                            await callback.message.answer(error_message)
+                                            # Сохраняем сообщение об ошибке в историю
+                                            service.conversation_manager.add_message(user_id, "assistant", error_message)
                                             return
                                     
                                     except Exception as e:
@@ -706,6 +731,8 @@ async def select_sheet_list(callback: CallbackQuery):
                     
                     # Отправляем обычный текстовый ответ пользователю
                     await callback.message.answer(result)
+                    # Сохраняем ответ ассистента в историю
+                    service.conversation_manager.add_message(user_id, "assistant", result)
                     
                 except Exception as e:
                     logger.error(f"Ошибка выполнения запроса с выбранным листом: {e}")
@@ -787,6 +814,97 @@ async def info_more_lists(callback: CallbackQuery):
     """
     await callback.answer(
         "Показаны первые 20 листов. Укажите название листа в сообщении для работы с другими листами.",
+        show_alert=True
+    )
+
+
+@router.callback_query(lambda c: c.data.startswith("select_template:"))
+async def select_template(callback: CallbackQuery):
+    """
+    Обработчик выбора шаблона для создания нового листа
+    
+    Args:
+        callback: Callback query с данными: user_id:template_index
+    """
+    try:
+        await callback.answer("⏳ Создаю лист из шаблона...")
+        
+        # Парсим данные из callback_data
+        parts = callback.data.split(":")
+        if len(parts) < 3:
+            await callback.message.answer("❌ Ошибка: неверный формат данных")
+            return
+        
+        callback_user_id = int(parts[1])
+        template_index = int(parts[2])
+        user_id = callback.from_user.id
+        
+        # Проверяем что это тот же пользователь
+        if callback_user_id != user_id:
+            await callback.answer("❌ Эта кнопка не для вас", show_alert=True)
+            return
+        
+        # Получаем сохраненные данные о выборе шаблона
+        service = await get_sheets_service()
+        pending_data = service.conversation_manager.get_pending_matches(user_id)
+        
+        if not pending_data or not pending_data.get("template_selection"):
+            await callback.message.answer("❌ Данные о выборе шаблона устарели. Пожалуйста, повторите запрос.")
+            return
+        
+        # Получаем список шаблонов из сохраненных данных
+        templates = pending_data.get("templates", [])
+        if template_index >= len(templates):
+            await callback.message.answer("❌ Неверный индекс шаблона")
+            return
+        
+        selected_template = templates[template_index]
+        template_name = selected_template.get("title", "")
+        spreadsheet_id = pending_data.get("spreadsheet_id", "")
+        new_sheet_name = pending_data.get("new_sheet_name", "")
+        
+        if not new_sheet_name:
+            await callback.message.answer("❌ Не указано имя для нового листа")
+            return
+        
+        logger.info(
+            f"Пользователь {user_id} выбрал шаблон '{template_name}' "
+            f"для создания листа '{new_sheet_name}' в таблице {spreadsheet_id}"
+        )
+        
+        # Создаем лист из шаблона
+        result = await service.create_sheet_from_template(
+            user_id=user_id,
+            spreadsheet_id=spreadsheet_id,
+            template_sheet_name=template_name,
+            new_sheet_name=new_sheet_name
+        )
+        
+        # Очищаем сохраненные данные
+        service.conversation_manager.clear_pending_matches(user_id)
+        
+        # Отправляем результат
+        await callback.message.answer(result)
+        
+        # Сохраняем в историю диалога
+        service.conversation_manager.add_message(user_id, "user", f"Создать лист '{new_sheet_name}' из шаблона '{template_name}'")
+        service.conversation_manager.add_message(user_id, "assistant", result)
+        
+    except Exception as e:
+        logger.error(f"Ошибка выбора шаблона: {e}")
+        await callback.answer("❌ Ошибка при создании листа из шаблона", show_alert=True)
+
+
+@router.callback_query(lambda c: c.data == "info_more_templates")
+async def info_more_templates(callback: CallbackQuery):
+    """
+    Информация о том, что показаны не все шаблоны
+    
+    Args:
+        callback: Callback query
+    """
+    await callback.answer(
+        "Показаны первые 20 шаблонов. Укажите название шаблона в сообщении для работы с другими шаблонами.",
         show_alert=True
     )
 
