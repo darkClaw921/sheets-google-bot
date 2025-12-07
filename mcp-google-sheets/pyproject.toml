@@ -1,0 +1,13 @@
+[project]
+name = "mcp-google-sheets"
+version = "0.1.0"
+description = "MCP server for Google Sheets integration using gspread"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=0.7.0",
+    "gspread>=6.2.0",
+    "google-auth>=2.37.0",
+    "loguru>=0.7.3",
+]
+
